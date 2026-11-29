@@ -101,7 +101,6 @@ button.sub{min-width:0;font-size:14px;border-width:2px;padding:9px 18px;opacity:
 <div id="toast" class="hide"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 'use strict';
 /* =====================================================================
@@ -515,47 +514,76 @@ function updateHud(){
   setHud('bG','lock',S.f[G.me].rec>0&&p==='record');      // guard icon greys out during the 0.5 s recovery
 }
 
-/* ---------- networking (PeerJS / WebRTC data channel) ---------- */
-const NET={peer:null,conn:null,host:false},PREFIX='kage-duel-v1-room-';
-function send(o){if(NET.conn&&NET.conn.open)NET.conn.send(o)}
-function netClose(){try{if(NET.peer)NET.peer.destroy()}catch(e){}NET.peer=NET.conn=null}
-function bindConn(c){NET.conn=c;c.on('data',onMsg);c.on('close',onLost);c.on('error',onLost)}
-function onLost(){if(G.phase==='home')return;$('toast').textContent='Opponent disconnected';show('toast',true);setTimeout(()=>location.reload(),1800)}
-function createRoom(){
-  if(typeof Peer==='undefined'){$('cMsg').textContent='Network library failed to load';return}
-  netClose();NET.host=true;G.me=0;const code=String(1000+Math.floor(Math.random()*9000));$('code').textContent=code;$('cMsg').textContent='Opening room…';
-  const peer=NET.peer=new Peer(PREFIX+code);
-  peer.on('open',()=>{$('cMsg').textContent='Waiting for Player 2…'});
-  peer.on('connection',c=>{if(NET.conn){c.close();return}bindConn(c);c.on('open',hostStart)});
-  peer.on('error',e=>{if(NET.peer!==peer)return;
-    if(e.type==='unavailable-id'){createRoom()}                       // code already in use → roll a new one
-    else if(G.phase==='home')$('cMsg').textContent='Network error: '+e.type});
+/* ---------- networking (room relay on the kage-duel Worker; Pages cannot host the Durable Object) ---------- */
+const NET={ws:null,open:false,host:false,timer:null,ping:null},PREFIX='kage-duel-v1-room-';
+function send(o){if(NET.ws&&NET.ws.readyState===1)NET.ws.send(JSON.stringify(o))}
+function netClose(){
+  clearTimeout(NET.timer);if(NET.ping){clearInterval(NET.ping);NET.ping=null}
+  const ws=NET.ws;NET.ws=null;NET.open=false;NET.lost=false;
+  if(ws){try{ws.onopen=ws.onclose=ws.onerror=ws.onmessage=null;ws.close()}catch(e){}}
 }
-function hostStart(){const seed=(Math.random()*1e9)|0;send({t:'start',seed});startMatch(seed)}
-function joinRoom(code){
-  if(typeof Peer==='undefined'){$('jMsg').textContent='Network library failed to load';return}
-  netClose();NET.host=false;G.me=1;$('jMsg').textContent='Connecting…';
-  const peer=NET.peer=new Peer();
-  peer.on('open',()=>{const c=peer.connect(PREFIX+code,{reliable:true,serialization:'json'});bindConn(c);
-    c.on('open',()=>{$('jMsg').textContent='Connected! Starting…'})});
-  peer.on('error',e=>{if(NET.peer!==peer)return;
-    if(G.phase==='home'){$('jMsg').textContent=e.type==='peer-unavailable'?'Room not found':'Network error: '+e.type}});
-}
-// incoming messages: start · rec · round · over · again
+function onLost(){if(NET.lost||G.phase==='home')return;NET.lost=true;$('toast').textContent='Opponent disconnected';show('toast',true);setTimeout(()=>location.reload(),1800)}
 function onMsg(m){
   if(!m||typeof m!=='object')return;
   switch(m.t){
-    case 'start': if(!NET.host)startMatch(m.seed);break;                               // time-of-day seed from host
-    case 'rec': if(S&&m.n===G.round&&Array.isArray(m.d)){G.opRec=m.d;tryFight()}break; // opponent's recording
+    case 'start': if(!NET.host)startMatch(m.seed);break;
+    case 'rec': if(S&&m.n===G.round&&Array.isArray(m.d)){G.opRec=m.d;tryFight()}break;
     case 'round': if(NET.host||!S)break;
       if(G.phase==='fight')G.pending=m;else if(m.n>G.round)startRound(m.n,m.st);break;
-    case 'over': if(NET.host||!S)break;                                                // safety net if the sims ever disagree
+    case 'over': if(NET.host||!S)break;
       if(G.phase==='roundend'){S.f[1-m.w].dead=true;S.over=true;S.winner=m.w;G.phase='over';G.endT=0}break;
     case 'again': G.againOp=true;
       if(G.againMe){if(NET.host)hostStart()}else $('rMsg').textContent='Opponent wants a rematch!';break;
   }
 }
-
+function netConnect(code,isHost,onReady,onErr){
+  netClose();
+  const u='wss://kage-duel.area977.workers.dev/ws?code='+encodeURIComponent(code)+'&role='+(isHost?'host':'join');
+  let ws,done=false;
+  const fail=err=>{if(done)return;done=true;clearTimeout(NET.timer);onErr(err)};
+  try{ws=NET.ws=new WebSocket(u)}catch(e){onErr('failed');return}
+  NET.timer=setTimeout(()=>{if(NET.ws===ws&&!NET.open){try{ws.close()}catch(e){}fail('timeout')}},15000);
+  ws.onmessage=ev=>{
+    if(ev.data==='pong')return;
+    let m;try{m=JSON.parse(ev.data)}catch(e){return}
+    if(!m||typeof m!=='object')return;
+    if(m.t==='_hello'){
+      if(done)return;clearTimeout(NET.timer);NET.open=true;
+      NET.ping=setInterval(()=>{if(NET.ws&&NET.ws.readyState===1)NET.ws.send('ping')},20000);
+      onReady(isHost?'waiting':'joined');return;
+    }
+    if(m.t==='_joined'){if(isHost)onReady('peer');return}
+    if(m.t==='_error'){fail(m.e||'error');try{ws.close()}catch(e){}return}
+    if(m.t==='_lost'){onLost();return}
+    onMsg(m);
+  };
+  ws.onclose=ev=>{
+    if(NET.ws!==ws)return;
+    if(!NET.open){if(ev.code===4004||ev.reason==='peer-unavailable')fail('peer-unavailable');
+      else if(ev.code===4002||ev.reason==='unavailable-id')fail('unavailable-id');
+      else if(ev.code===4003||ev.reason==='full')fail('full');
+      else fail('failed')}
+    else onLost();
+  };
+}
+function createRoom(){
+  netClose();NET.host=true;G.me=0;const code=String(1000+Math.floor(Math.random()*9000));$('code').textContent=code;$('cMsg').textContent='Opening room…';
+  netConnect(code,true,state=>{
+    if(state==='waiting')$('cMsg').textContent='Waiting for Player 2…';
+    else if(state==='peer')hostStart();
+  },err=>{
+    if(err==='unavailable-id'){createRoom();return}
+    $('cMsg').textContent=err==='timeout'?'Connection timed out':'Network error';
+  });
+}
+function hostStart(){const seed=(Math.random()*1e9)|0;send({t:'start',seed});startMatch(seed)}
+function joinRoom(code){
+  netClose();NET.host=false;G.me=1;$('jMsg').textContent='Connecting…';
+  netConnect(code,false,()=>{$('jMsg').textContent='Connected! Starting…'},err=>{
+    $('jMsg').textContent=err==='peer-unavailable'?'Room not found':err==='timeout'?'Connection timed out':err==='full'?'Room is full':'Network error';
+  });
+}
+// incoming messages: start · rec · round · over · again
 /* ---------- input: virtual joystick, attack/guard buttons, keyboard fallback ---------- */
 const IN={jx:0,jy:0,jid:-1,atk:0,grd:0,k:{},out:[0,0,0]};
 const BUF=6; // button presses are latched for 6 frames so taps during cooldown are not lost
